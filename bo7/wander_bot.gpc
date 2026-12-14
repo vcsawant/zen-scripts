@@ -1,0 +1,493 @@
+// BO7 Wander Bot: a moving practice target for private matches
+//
+// Runs on a second console. The account it drives wanders around like a
+// player, fires now and then, and produces constant input so it is never
+// AFK-kicked. The Zen cannot see the game, so everything is blind and timed:
+// the bot does not know where it is, what it faces, or whether it is alive.
+//
+// Layout (Bumper Jumper Tactical Flipped):
+//   R1 = shoot, L1 = aim, L2 = jump, R3 = crouch / slide, L3 = sprint.
+//
+// Controls (on the bot's controller)
+//   Hold touchpad click 1 s  -> start / stop. Fires at the 1 s mark.
+//                               One rumble = started, two = stopped.
+//   Touch any stick / button -> pauses the bot at once and hands you full
+//                               manual control. It resumes RESUME_MS after
+//                               your last input.
+//   The script always boots OFF. The OLED shows BOT OFF / BOT ON / PAUSED.
+//
+// Behaviour while ON: five independent timers, each picking its next action
+// and its next delay at random, so combinations do not repeat.
+//   Move    - left stick: forward, forward-diagonal, strafe, backpedal or
+//             stop. Some forward moves tap L3 to sprint.
+//   Look    - right stick: mostly small turns, sometimes a big swing. Some
+//             turns add a pitch nudge up then an equal one down.
+//   Action  - jump, slide (only while sprinting) or a crouch that stands
+//             back up shortly after.
+//   Fire    - an R1 burst, half the time aiming down sights first.
+//   Unstick - every UNSTICK_MS: a big turn, forward, and a jump. This is
+//             what gets it out of corners.
+//
+// Safety
+//   The bot only ever drives the sticks, R1, L1, L2, L3 and R3. It never
+//   presses Cross, Circle, Square, Triangle, Options, Share, R2 or the
+//   D-pad, so it cannot confirm or buy anything if a match ends under it.
+//
+// Notes
+//   - Turn distance depends on the bot account's sensitivity. TURN_SCALE
+//     scales every turn; 100 = as written, 50 = half, 150 = one and a half.
+//   - If the bot's controller has stick drift beyond DEADZONE the bot will
+//     sit in PAUSED forever. Raise DEADZONE.
+//   - Pausing or stopping mid-crouch drops the stand-up tap, so the bot may
+//     stay crouched until its next jump or sprint.
+//   - Nothing is saved. Tune with the defines below and recompile.
+
+// --- Tuning: control ---
+
+define TOGGLE_MS   = 1000;   // touchpad hold that starts / stops the bot
+define RESUME_MS   = 3000;   // quiet time after your last input before it resumes
+define DEADZONE    = 20;     // real stick deflection that counts as you touching it
+define TAP_MS      = 100;    // length of a button tap
+define TURN_SCALE  = 100;    // % applied to every turn, match to sensitivity
+define UNSTICK_MS  = 10000;  // forced big turn + forward + jump this often
+
+// --- Tuning: move (left stick) ---
+// Cumulative chances out of 100. Whatever is left above MV_BACK is "stop".
+
+define MV_FWD      = 45;     // 45% straight forward
+define MV_DIAG     = 70;     // 25% forward-diagonal
+define MV_STRAFE   = 85;     // 15% strafe
+define MV_BACK     = 90;     //  5% backpedal, remaining 10% stop
+define DIAG_X      = 70;     // sideways deflection on a diagonal
+define MOVE_MIN_MS = 400;    // how long one move lasts
+define MOVE_MAX_MS = 2500;
+define STOP_MIN_MS = 300;    // how long a stop lasts
+define STOP_MAX_MS = 1200;
+define SPRINT_PCT  = 40;     // chance a forward move sprints
+
+// --- Tuning: look (right stick) ---
+
+define LOOK_MIN_MS  = 500;   // gap between turns
+define LOOK_MAX_MS  = 3000;
+define SMALL_PCT    = 70;    // chance a turn is small, otherwise large
+define SMALL_MIN    = 25;    // small turn: deflection and duration
+define SMALL_MAX    = 45;
+define SMALL_MIN_MS = 150;
+define SMALL_MAX_MS = 400;
+define LARGE_MIN    = 70;    // large turn: deflection and duration
+define LARGE_MAX    = 100;
+define LARGE_MIN_MS = 300;
+define LARGE_MAX_MS = 700;
+define PITCH_PCT    = 20;    // chance a turn also nudges pitch
+define PITCH_AMT    = 30;    // pitch deflection, up for half the turn then down
+
+// --- Tuning: actions ---
+// Cumulative chances out of 100. Whatever is left above AC_SLIDE is "crouch".
+
+define ACT_MIN_MS    = 2000; // gap between actions
+define ACT_MAX_MS    = 8000;
+define AC_JUMP       = 50;   // 50% jump
+define AC_SLIDE      = 75;   // 25% slide (crouch instead when not sprinting)
+define SLIDE_MS      = 120;  // R3 press for a slide. Long presses dive.
+define CROUCH_MIN_MS = 400;  // how long a crouch lasts before standing
+define CROUCH_MAX_MS = 1200;
+
+// --- Tuning: fire ---
+
+define FIRE_MIN_MS  = 4000;  // gap between bursts
+define FIRE_MAX_MS  = 15000;
+define BURST_MIN_MS = 200;   // how long R1 is held
+define BURST_MAX_MS = 900;
+define ADS_PCT      = 50;    // chance a burst aims down sights first
+define ADS_LEAD_MS  = 250;   // L1 goes down this long before R1
+
+// --- Tuning: unstick ---
+
+define UNSTICK_MIN_MS = 500; // length of the forced turn
+define UNSTICK_MAX_MS = 900;
+define UNSTICK_RUN_MS = 600; // keeps walking forward this long after the turn
+
+// --- Constants ---
+
+define ST_OFF    = 0;
+define ST_ON     = 1;
+define ST_PAUSED = 2;
+
+define LARGE_W = 16;         // OLED font glyph widths (px)
+define SMALL_W = 7;
+
+const string S_BOT_OFF = "BOT OFF";
+const string S_BOT_ON  = "BOT ON";
+const string S_PAUSED  = "PAUSED";
+const string S_HINT    = "HOLD TOUCHPAD 1S";
+
+// --- State ---
+
+int bot_state  = ST_OFF;
+int oled_dirty = TRUE;       // draw the status once at boot
+int rumble_left;             // pulses still to play
+
+int dt;                      // ms since the previous loop
+int ticks;                   // free-running loop counter, 0..65535, seeds the generator
+int seed;                    // random generator state, 0..65535
+int touch_t;                 // ms the touchpad has been held, capped at TOGGLE_MS
+int touched;                 // real input seen this loop
+int idle_t;                  // ms without real input while PAUSED
+int r;                       // scratch for a 0..99 roll
+
+int mv_t;                    // ms left in the current move
+int mv_x, mv_y;              // left stick for the current move
+int sprinting;               // current move is a sprint
+int l3_t;                    // ms left on the sprint tap
+
+int lk_wait;                 // ms until the next turn
+int lk_t;                    // ms left in the current turn, 0 = not turning
+int lk_dur;                  // full length of the current turn
+int lk_x, lk_y;              // right stick for the current turn
+
+int ac_wait;                 // ms until the next action
+int l2_t;                    // ms left on the jump tap
+int r3_t;                    // ms left on the crouch / slide press
+int cr_wait;                 // ms until the stand-up tap, 0 = not crouched
+
+int fr_wait;                 // ms until the next burst
+int ads_t;                   // ms left holding L1
+int r1_delay;                // ms before R1 goes down
+int r1_t;                    // ms left holding R1
+
+int un_t;                    // ms since the last unstick
+
+main {
+    dt = get_rtime();
+    ticks = (ticks + 1) % 65536;
+
+    // Nothing has been written yet this loop, so get_val still holds the
+    // controller's own values.
+    read_real_input();
+
+    // --- Toggle: touchpad held TOGGLE_MS, fires once per hold ---
+    if(get_val(PS4_TOUCH)) {
+        if(touch_t < TOGGLE_MS) {
+            touch_t = touch_t + dt;
+            if(touch_t >= TOGGLE_MS) toggle_bot();
+        }
+    } else {
+        touch_t = 0;
+    }
+
+    // --- Pause on real input, resume after RESUME_MS of quiet ---
+    if(bot_state != ST_OFF) {
+        if(touched) {
+            idle_t = 0;
+            if(bot_state == ST_ON) {
+                bot_state  = ST_PAUSED;
+                oled_dirty = TRUE;
+            }
+        } else if(bot_state == ST_PAUSED) {
+            idle_t = idle_t + dt;
+            if(idle_t >= RESUME_MS) {
+                bot_state  = ST_ON;
+                oled_dirty = TRUE;
+                reset_layers();
+            }
+        }
+    }
+
+    // --- Behaviour. When this block is skipped nothing is written, so the
+    //     controller passes straight through and nothing can stay held. ---
+    if(bot_state == ST_ON) {
+        tick_move();
+        tick_look();
+        tick_action();
+        tick_fire();
+        tick_unstick();
+        apply_outputs();
+    }
+
+    // --- Rumble driver: play queued pulses one at a time ---
+    if(rumble_left > 0 && !combo_running(RumblePulse)) {
+        rumble_left = rumble_left - 1;
+        combo_run(RumblePulse);
+    }
+
+    if(oled_dirty) {
+        oled_dirty = FALSE;
+        draw_status();
+    }
+}
+
+// --- Combos ---
+
+combo RumblePulse {
+    set_rumble(RUMBLE_A, 80);
+    set_rumble(RUMBLE_B, 80);
+    wait(150);
+    reset_rumble();
+    wait(120);
+}
+
+// --- Control ---
+
+// Sets touched when any stick is past DEADZONE or any button is down.
+// The touchpad is left out so holding it to stop does not pause first.
+function read_real_input() {
+    touched = FALSE;
+    if(past_deadzone(get_val(PS4_LX))) touched = TRUE;
+    if(past_deadzone(get_val(PS4_LY))) touched = TRUE;
+    if(past_deadzone(get_val(PS4_RX))) touched = TRUE;
+    if(past_deadzone(get_val(PS4_RY))) touched = TRUE;
+    if(get_val(PS4_L1) || get_val(PS4_R1) || get_val(PS4_L2) || get_val(PS4_R2)) touched = TRUE;
+    if(get_val(PS4_L3) || get_val(PS4_R3)) touched = TRUE;
+    if(get_val(PS4_CROSS) || get_val(PS4_CIRCLE) || get_val(PS4_SQUARE) || get_val(PS4_TRIANGLE)) touched = TRUE;
+    if(get_val(PS4_UP) || get_val(PS4_DOWN) || get_val(PS4_LEFT) || get_val(PS4_RIGHT)) touched = TRUE;
+    if(get_val(PS4_OPTIONS) || get_val(PS4_SHARE) || get_val(PS4_PS)) touched = TRUE;
+}
+
+function past_deadzone(v) {
+    if(v > DEADZONE)  return TRUE;
+    if(v < -DEADZONE) return TRUE;
+    return FALSE;
+}
+
+function toggle_bot() {
+    if(bot_state == ST_OFF) {
+        // When you press is the entropy: loops since boot, plus the hold.
+        seed = (ticks * 31 + touch_t) % 65536;
+        bot_state   = ST_ON;
+        idle_t      = 0;
+        rumble_left = 1;
+        reset_layers();
+    } else {
+        bot_state   = ST_OFF;
+        rumble_left = 2;
+    }
+    oled_dirty = TRUE;
+}
+
+// Fresh start for every layer: move picks at once, the rest wait their turn.
+function reset_layers() {
+    mv_t = 0;
+    mv_x = 0;
+    mv_y = 0;
+    sprinting = FALSE;
+    l3_t = 0;
+
+    lk_wait = rnd(LOOK_MIN_MS, LOOK_MAX_MS);
+    lk_t   = 0;
+    lk_dur = 0;
+    lk_x   = 0;
+    lk_y   = 0;
+
+    ac_wait = rnd(ACT_MIN_MS, ACT_MAX_MS);
+    l2_t    = 0;
+    r3_t    = 0;
+    cr_wait = 0;
+
+    fr_wait  = rnd(FIRE_MIN_MS, FIRE_MAX_MS);
+    ads_t    = 0;
+    r1_delay = 0;
+    r1_t     = 0;
+
+    un_t = 0;
+}
+
+// --- Random ---
+
+// Linear congruential generator, 16 bits of state. The product peaks near
+// 1.65 billion, inside a signed 32-bit int. rnd scales by the top bits,
+// which are the well-mixed ones. Spans up to 30000 stay in range.
+function rnd(lo, hi) {
+    seed = (seed * 25173 + 13849) % 65536;
+    return lo + (seed * (hi - lo + 1)) / 65536;
+}
+
+function rnd_sign() {
+    if(rnd(0, 1)) return 1;
+    return -1;
+}
+
+// --- Layers ---
+
+function tick_move() {
+    if(l3_t > 0) l3_t = l3_t - dt;
+    mv_t = mv_t - dt;
+    if(mv_t <= 0) pick_move();
+}
+
+function pick_move() {
+    mv_x = 0;
+    mv_y = 0;
+    sprinting = FALSE;
+    mv_t = rnd(MOVE_MIN_MS, MOVE_MAX_MS);
+
+    r = rnd(0, 99);
+    if(r < MV_FWD) {
+        mv_y = -100;
+    } else if(r < MV_DIAG) {
+        mv_y = -100;
+        mv_x = DIAG_X * rnd_sign();
+    } else if(r < MV_STRAFE) {
+        mv_x = 100 * rnd_sign();
+    } else if(r < MV_BACK) {
+        mv_y = 100;
+    } else {
+        mv_t = rnd(STOP_MIN_MS, STOP_MAX_MS);
+    }
+
+    if(mv_y < 0) {
+        if(rnd(0, 99) < SPRINT_PCT) {
+            sprinting = TRUE;
+            l3_t = TAP_MS;
+        }
+    }
+}
+
+function tick_look() {
+    if(lk_t > 0) {
+        lk_t = lk_t - dt;
+        if(lk_t <= 0) {
+            lk_t = 0;
+            lk_wait = rnd(LOOK_MIN_MS, LOOK_MAX_MS);
+        }
+    } else {
+        lk_wait = lk_wait - dt;
+        if(lk_wait <= 0) pick_look();
+    }
+}
+
+function pick_look() {
+    if(rnd(0, 99) < SMALL_PCT) {
+        lk_x   = rnd(SMALL_MIN, SMALL_MAX);
+        lk_dur = rnd(SMALL_MIN_MS, SMALL_MAX_MS);
+    } else {
+        lk_x   = rnd(LARGE_MIN, LARGE_MAX);
+        lk_dur = rnd(LARGE_MIN_MS, LARGE_MAX_MS);
+    }
+    lk_x = (lk_x * rnd_sign() * TURN_SCALE) / 100;
+
+    lk_y = 0;
+    if(rnd(0, 99) < PITCH_PCT) lk_y = PITCH_AMT * rnd_sign();
+
+    lk_t = lk_dur;
+}
+
+function tick_action() {
+    if(l2_t > 0) l2_t = l2_t - dt;
+    if(r3_t > 0) r3_t = r3_t - dt;
+
+    // Stand back up from a crouch
+    if(cr_wait > 0) {
+        cr_wait = cr_wait - dt;
+        if(cr_wait <= 0) {
+            cr_wait = 0;
+            r3_t = TAP_MS;
+        }
+    }
+
+    ac_wait = ac_wait - dt;
+    if(ac_wait <= 0) {
+        ac_wait = rnd(ACT_MIN_MS, ACT_MAX_MS);
+        pick_action();
+    }
+}
+
+function pick_action() {
+    r = rnd(0, 99);
+    if(r < AC_JUMP) {
+        l2_t = TAP_MS;
+    } else if(r < AC_SLIDE && sprinting) {
+        r3_t = SLIDE_MS;
+    } else if(cr_wait <= 0) {
+        r3_t    = TAP_MS;
+        cr_wait = rnd(CROUCH_MIN_MS, CROUCH_MAX_MS);
+    }
+}
+
+function tick_fire() {
+    if(ads_t > 0) ads_t = ads_t - dt;
+    if(r1_delay > 0) {
+        r1_delay = r1_delay - dt;
+    } else if(r1_t > 0) {
+        r1_t = r1_t - dt;
+    }
+
+    fr_wait = fr_wait - dt;
+    if(fr_wait <= 0) {
+        fr_wait  = rnd(FIRE_MIN_MS, FIRE_MAX_MS);
+        r1_t     = rnd(BURST_MIN_MS, BURST_MAX_MS);
+        r1_delay = 0;
+        ads_t    = 0;
+        if(rnd(0, 99) < ADS_PCT) {
+            r1_delay = ADS_LEAD_MS;
+            ads_t    = ADS_LEAD_MS + r1_t;
+        }
+    }
+}
+
+// Overrides whatever move and look were doing: big turn, forward, jump.
+function tick_unstick() {
+    un_t = un_t + dt;
+    if(un_t >= UNSTICK_MS) {
+        un_t = 0;
+
+        lk_x   = (100 * rnd_sign() * TURN_SCALE) / 100;
+        lk_y   = 0;
+        lk_dur = rnd(UNSTICK_MIN_MS, UNSTICK_MAX_MS);
+        lk_t   = lk_dur;
+
+        mv_x = 0;
+        mv_y = -100;
+        mv_t = lk_dur + UNSTICK_RUN_MS;
+        sprinting = FALSE;
+
+        l2_t = TAP_MS;
+    }
+}
+
+// --- Output ---
+
+// The only place the bot writes to the controller. Every output it owns is
+// written every loop, pressed or not.
+function apply_outputs() {
+    set_val(PS4_LX, mv_x);
+    set_val(PS4_LY, mv_y);
+
+    if(lk_t > 0) {
+        set_val(PS4_RX, clamp100(lk_x));
+        // Pitch nudge: one way for the first half of the turn, back for the second
+        if(lk_t > lk_dur / 2) set_val(PS4_RY, lk_y);
+        else                  set_val(PS4_RY, -lk_y);
+    } else {
+        set_val(PS4_RX, 0);
+        set_val(PS4_RY, 0);
+    }
+
+    set_val(PS4_L3, pressed(l3_t));
+    set_val(PS4_L2, pressed(l2_t));
+    set_val(PS4_R3, pressed(r3_t));
+    set_val(PS4_L1, pressed(ads_t));
+    if(r1_delay <= 0) set_val(PS4_R1, pressed(r1_t));
+    else              set_val(PS4_R1, 0);
+}
+
+function pressed(t) {
+    if(t > 0) return 100;
+    return 0;
+}
+
+function clamp100(v) {
+    if(v > 100)  return 100;
+    if(v < -100) return -100;
+    return v;
+}
+
+// --- OLED ---
+
+// State in large text, centred, with the toggle hint underneath
+function draw_status() {
+    cls_oled(OLED_BLACK);
+    if(bot_state == ST_ON)     print(64 - (6 * LARGE_W) / 2, 16, OLED_FONT_LARGE, OLED_WHITE, S_BOT_ON[0]);
+    if(bot_state == ST_PAUSED) print(64 - (6 * LARGE_W) / 2, 16, OLED_FONT_LARGE, OLED_WHITE, S_PAUSED[0]);
+    if(bot_state == ST_OFF)    print(64 - (7 * LARGE_W) / 2, 16, OLED_FONT_LARGE, OLED_WHITE, S_BOT_OFF[0]);
+    print(64 - (16 * SMALL_W) / 2, 50, OLED_FONT_SMALL, OLED_WHITE, S_HINT[0]);
+}

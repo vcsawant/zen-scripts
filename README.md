@@ -201,3 +201,87 @@ the weapon:
    starts dropping.
 
 If a specific weapon misbehaves at that value, raise TAP MS for it.
+
+## bo7/wander_bot.gpc
+
+Call of Duty: Black Ops 7 script that turns a second console into a moving
+practice target for private matches. The account it drives wanders around
+like a player, fires now and then, and produces constant input so it is never
+AFK-kicked. Load it into its own slot on the Zen attached to the second
+console. It shares nothing with `aim_jiggle.gpc`.
+
+The Zen cannot see the game, so the bot is blind. It does not know where it
+is, what it is facing, or whether it is alive. Invite the second account to
+the private lobby by hand and start the bot once the match is live.
+
+### Required layout
+
+The bot account must use Bumper Jumper Tactical Flipped: R1 = shoot, L1 = aim,
+L2 = jump, R3 = crouch / slide, L3 = sprint.
+
+### Controls
+
+All of these are on the bot's controller.
+
+| Action | Input | Feedback |
+|---|---|---|
+| Start | Hold touchpad click for 1 second | One rumble, OLED shows BOT ON |
+| Stop | Hold touchpad click for 1 second | Two rumbles, OLED shows BOT OFF |
+| Pause and take over | Touch any stick or button | OLED shows PAUSED |
+| Resume | Leave the controller alone for 3 seconds | OLED shows BOT ON |
+
+The toggle fires at the 1 second mark while you are still holding. The script
+always boots off. While paused or off, the controller passes straight through,
+so use a pause to walk the bot somewhere or free it from a corner.
+
+### What it does
+
+Five timers run independently, each picking its next action and its next
+delay at random.
+
+| Layer | How often | What |
+|---|---|---|
+| Move | Every 0.4 to 2.5 s | Forward 45%, forward-diagonal 25%, strafe 15%, backpedal 5%, stop 10%. 40% of forward moves sprint |
+| Look | Every 0.5 to 3 s | A small turn 70% of the time, a large one 30%. One turn in five nudges pitch up then back down |
+| Action | Every 2 to 8 s | Jump 50%, slide 25% (only while sprinting), crouch 25% |
+| Fire | Every 4 to 15 s | An R1 burst of 0.2 to 0.9 s, half the time aiming down sights first |
+| Unstick | Every 10 s | A big turn, forward movement and a jump, whatever else was happening |
+
+The bot only ever drives the sticks, R1, L1, L2, L3 and R3. It never presses
+Cross, Circle, Square, Triangle, Options, Share, R2 or the D-pad, so it
+cannot confirm or buy anything in a menu if a match ends while it is running.
+
+### Tuning
+
+There is no menu and nothing is saved. Every value is a `define` at the top
+of the file with a comment. Change it and recompile. The ones most likely to
+need adjusting:
+
+| Define | Default | What it changes |
+|---|---|---|
+| `TURN_SCALE` | 100 | Percentage applied to every turn. Lower it if the bot spins too far, which depends on the bot account's sensitivity |
+| `SLIDE_MS` | 120 | How long R3 is pressed for a slide. Too long and it dives |
+| `UNSTICK_MS` | 10000 | How often the forced turn and jump happens. Lower it if the bot spends too long in corners |
+| `DEADZONE` | 20 | Stick deflection that counts as you touching the controller. Raise it if stick drift keeps the bot paused |
+| `RESUME_MS` | 3000 | Quiet time before a paused bot resumes |
+| `FIRE_MIN_MS`, `FIRE_MAX_MS` | 4000, 15000 | Gap between bursts |
+
+### Known limits
+
+- Position resets every time the bot dies, and it keeps sending input through
+  the killcam. Neither causes problems.
+- Stopping or pausing while it is crouched skips the stand-up tap, so it can
+  stay crouched until its next jump or sprint.
+- It keeps running after a match ends. Stop it with the touchpad.
+
+### Test checklist
+
+1. Compiles clean in Zen Studio and boots to BOT OFF with a normal controller.
+2. Hold the touchpad 1 second: one rumble, BOT ON, it moves.
+3. Nudge a stick: instant manual control, then it resumes 3 seconds after you
+   let go.
+4. Hold the touchpad 1 second: two rumbles, BOT OFF, nothing stays held.
+5. Fifteen minutes in a private match with no AFK kick.
+6. It gets out of a corner within about 20 seconds.
+7. Left on through the end of a match, it changes nothing in the menus.
+8. Turns look natural. If not, adjust `TURN_SCALE`.
